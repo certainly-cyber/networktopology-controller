@@ -4,7 +4,7 @@ go 1.18
 
 require (
 	github.com/diktyo-io/appgroup-api v1.0.4-alpha.0.20231010075703-d085f3557a16
-	github.com/diktyo-io/networktopology-api v1.0.5-alpha.0.20231120094806-a0e4db2a5bb1
+	github.com/diktyo-io/networktopology-api v1.0.7-alpha
 	github.com/spf13/pflag v1.0.5
 	k8s.io/api v0.23.10
 	k8s.io/apimachinery v0.23.10
@@ -27,7 +27,9 @@ require (
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/docker/distribution v2.7.1+incompatible // indirect
 	github.com/emicklei/go-restful v2.9.5+incompatible // indirect
-	github.com/evanphx/json-patch v4.12.0+incompatible // indirect
+	// ===== BEGIN M2 =====
+	github.com/evanphx/json-patch v4.12.0+incompatible
+	// ===== END M2 =====
 	github.com/felixge/httpsnoop v1.0.1 // indirect
 	github.com/fsnotify/fsnotify v1.5.1 // indirect
 	github.com/go-logr/logr v1.2.0 // indirect

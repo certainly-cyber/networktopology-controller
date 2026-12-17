@@ -22,7 +22,9 @@ import (
 	"github.com/diktyo-io/networktopology-api/pkg/apis/networktopology/v1alpha1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	// ===== BEGIN M2 =====
+	jsonpatch "github.com/evanphx/json-patch"
+	// ===== END M2 =====
 	klog "k8s.io/klog/v2"
 )
 
@@ -36,11 +38,10 @@ func CreateMergePatch(original, new interface{}) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	patch, err := strategicpatch.CreateTwoWayMergePatch(pvByte, cloneByte, original)
-	if err != nil {
-		return nil, err
-	}
-	return patch, nil
+	// ===== BEGIN M2 =====
+	// MergePatchType updates nested map entries by node name and removes entries set to null.
+	return jsonpatch.CreateMergePatch(pvByte, cloneByte)
+	// ===== END M2 =====
 }
 
 // GetPodAppGroupLabel : get AppGroup from pod annotations

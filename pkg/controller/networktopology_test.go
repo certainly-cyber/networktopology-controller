@@ -21,7 +21,10 @@ import (
 )
 
 func TestNetworkTopologyController_Run(t *testing.T) {
-	ctx := context.TODO()
+	// ===== BEGIN M2 =====
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// ===== END M2 =====
 	//createTime := metav1.Time{Time: time.Now().Add(-72 * time.Hour)}
 
 	// Create Network Topology CRD
@@ -470,6 +473,13 @@ func TestNetworkTopologyController_Run(t *testing.T) {
 				if nt.Status.NodeCount != c.desiredNodeCount {
 					return false, fmt.Errorf("want %v, got %v", c.desiredNodeCount, nt.Status.NodeCount)
 				}
+				// ===== BEGIN M2 =====
+				// The original 13-node Netperf fixture sums to 762 ms from n2.
+				row := nt.Status.NodeAverageLatency["n2"]
+				if len(nt.Status.NodeAverageLatency) != 13 || row.MeasuredPeers != 12 || row.AverageMicroseconds != 63500 {
+					return false, fmt.Errorf("unexpected directed average from n2: %+v", row)
+				}
+				// ===== END M2 =====
 				//if nt.Spec.Weights == nil {
 				//	return false, fmt.Errorf("want %v, got %v", c.desiredWeights, nt.Status.Weights)
 				//}

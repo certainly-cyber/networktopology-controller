@@ -21,7 +21,9 @@ import (
 	"fmt"
 	util "networktopology-controller/util"
 	"reflect"
-	"strconv"
+	// ===== BEGIN M2 =====
+	"math"
+	// ===== END M2 =====
 	"sync"
 	"time"
 
@@ -131,6 +133,19 @@ func NewNetworkTopologyController(client kubernetes.Interface,
 	ctrl.nodeLister = nodeInformer.Lister()
 	ctrl.podLister = podInformer.Lister()
 	ctrl.configmapLister = comfigmapInformer.Lister()
+	// ===== BEGIN M2 =====
+	// Enqueue on ConfigMap creation, deletion, or data changes. Ignore metadata-only updates.
+	// The worker reads the latest cached data, so it can process several updates together.
+	comfigmapInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { ctrl.enqueueMeasurementNTs("add", obj) },
+		UpdateFunc: func(old, new interface{}) {
+			if !reflect.DeepEqual(old.(*v1.ConfigMap).Data, new.(*v1.ConfigMap).Data) {
+				ctrl.enqueueMeasurementNTs("update", new)
+			}
+		},
+		DeleteFunc: func(obj interface{}) { ctrl.enqueueMeasurementNTs("delete", obj) },
+	})
+	// ===== END M2 =====
 	ctrl.ntListerSynced = ntInformer.Informer().HasSynced
 	ctrl.nodeListerSynced = nodeInformer.Informer().HasSynced
 	ctrl.podListerSynced = podInformer.Informer().HasSynced
@@ -162,10 +177,13 @@ func (ctrl *NetworkTopologyController) Run(workers int, stopCh <-chan struct{}) 
 	klog.InfoS("Starting Network Topology controller")
 	defer klog.InfoS("Shutting Network Topology controller")
 
-	if !cache.WaitForCacheSync(stopCh, ctrl.ntListerSynced, ctrl.nodeListerSynced) {
+	// ===== BEGIN M2 =====
+	// Wait for all three caches to sync so the worker can distinguish missing samples from an incomplete cache.
+	if !cache.WaitForCacheSync(stopCh, ctrl.ntListerSynced, ctrl.nodeListerSynced, ctrl.configmapListerSynced) {
 		klog.Error("Cannot sync caches")
 		return
 	}
+	// ===== END M2 =====
 
 	klog.InfoS("Network Topology sync finished")
 
@@ -230,8 +248,7 @@ func (ctrl *NetworkTopologyController) nodeAdded(obj interface{}) {
 	zone := util.GetNodeLabel(node, v1.LabelTopologyZone)
 	segment := util.GetNodeLabel(node, string(v1alpha1.NetworkTopologySegment))
 
-	hasTopology := region != "" || zone != "" || segment != ""
-
+	// ===== BEGIN M2 =====
 	func() {
 		ctrl.lock.Lock()
 		defer ctrl.lock.Unlock()
@@ -246,9 +263,9 @@ func (ctrl *NetworkTopologyController) nodeAdded(obj interface{}) {
 	klog.V(5).Infof("Added node %v (region=%v zone=%v segment=%v) - Total node count: %v",
 		node.Name, region, zone, segment, ctrl.nodeCount)
 
-	if hasTopology {
-		ctrl.enqueueAllNTs()
-	}
+	// Even a node without topology labels can change the number of measured peers.
+	ctrl.enqueueAllNTs()
+	// ===== END M2 =====
 }
 
 // nodeUpdated reacts to a node update
@@ -331,8 +348,7 @@ func (ctrl *NetworkTopologyController) nodeDeleted(obj interface{}) {
 	zone := util.GetNodeLabel(node, v1.LabelTopologyZone)
 	segment := util.GetNodeLabel(node, string(v1alpha1.NetworkTopologySegment))
 
-	hasTopology := region != "" || zone != "" || segment != ""
-
+	// ===== BEGIN M2 =====
 	func() {
 		ctrl.lock.Lock()
 		defer ctrl.lock.Unlock()
@@ -345,9 +361,9 @@ func (ctrl *NetworkTopologyController) nodeDeleted(obj interface{}) {
 	klog.V(5).Infof("Removed node %v (region=%v zone=%v segment=%v) - Total node count: %v",
 		node.Name, region, zone, segment, ctrl.nodeCount)
 
-	if hasTopology {
-		ctrl.enqueueAllNTs()
-	}
+	// Even a node without topology labels can change the number of measured peers.
+	ctrl.enqueueAllNTs()
+	// ===== END M2 =====
 }
 
 // podAdded reacts to a Pod creation
@@ -669,8 +685,13 @@ func (ctrl *NetworkTopologyController) syncHandler(key string) error {
 	}()
 	nt, err := ctrl.ntLister.NetworkTopologies(namespace).Get(name)
 	if apierrs.IsNotFound(err) {
+		// ===== BEGIN M2 =====
+		// Forget the deleted resource and skip the deferred retry.
 		klog.V(5).InfoS("Network Topology has been deleted", "networkTopology", key)
+		ctrl.ntQueue.Forget(key)
+		err = nil // Do not back off and retry a deleted object.
 		return nil
+		// ===== END M2 =====
 	}
 	if err != nil {
 		klog.V(3).ErrorS(err, "Unable to retrieve Network Topology from store", "networkTopology", key)
@@ -685,24 +706,31 @@ func (ctrl *NetworkTopologyController) syncHandler(key string) error {
 		return err
 	}
 
+	// ===== BEGIN M2 =====
+	// Use the same nodes for NodeCount and the latency averages, including nodes without Pods or topology labels.
+	// Keep the cached object read-only and write status changes to ntCopy.
+	ntCopy.Status.NodeCount = int64(len(nodes))
 	configmap, err := ctrl.configmapLister.ConfigMaps(namespace).Get(ntCopy.Spec.ConfigmapName)
 	if apierrs.IsNotFound(err) {
-		klog.V(5).InfoS("ConfigMap has been deleted", "networkTopology", key)
-		return nil
+		// Clear stale averages if the ConfigMap is missing. Preserve domain weights until the ConfigMap returns.
+		// A missing ConfigMap means measurements are unavailable. A measured latency of zero is valid.
+		ntCopy.Status.NodeAverageLatency = nil
+		err = ctrl.patchNetworkTopology(nt, ntCopy, "missing", nil)
+		if err == nil {
+			ctrl.ntQueue.Forget(key)
+		}
+		return err
 	}
 	if err != nil {
 		klog.V(3).ErrorS(err, "Unable to retrieve ConfigMap from store", "networkTopology", key)
 		return err
 	}
 
-	klog.Infof("ConfigMap %v retrieved...", configmap.Name)
-
-	// Update Status of Network Topology CRD
-
-	// NodeCount
-	ctrl.lock.Lock()
-	ntCopy.Status.NodeCount = ctrl.nodeCount
-	ctrl.lock.Unlock()
+	// Refresh node averages on data changes even when domain weights are still current.
+	// Keep the sums only for logging.
+	averages, sums := nodeAverageLatency(nodes, configmap.Data)
+	ntCopy.Status.NodeAverageLatency = averages
+	// ===== END M2 =====
 
 	// Weights
 	ctrl.lock.Lock()
@@ -718,7 +746,10 @@ func (ctrl *NetworkTopologyController) syncHandler(key string) error {
 	if ntCopy.Status.WeightCalculationTime.IsZero() {
 		klog.V(5).InfoS("Initial Calculation of Weight List...")
 
-		var manualCosts v1alpha1.TopologyList
+		// ===== BEGIN M2 =====
+		// The CRD requires an array. Use an empty list when no manual weights are configured.
+		manualCosts := v1alpha1.TopologyList{}
+		// ===== END M2 =====
 		var manualRegionCosts v1alpha1.OriginList
 		var manualZoneCosts v1alpha1.OriginList
 		var manualSegmentCosts v1alpha1.OriginList
@@ -773,7 +804,10 @@ func (ctrl *NetworkTopologyController) syncHandler(key string) error {
 			klog.V(5).InfoS("Recalculation of Weight List...", "period", ctrl.weightCalculationPeriod)
 		}
 
-		var manualCosts v1alpha1.TopologyList
+		// ===== BEGIN M2 =====
+		// The CRD requires an array. Use an empty list when no manual weights are configured.
+		manualCosts := v1alpha1.TopologyList{}
+		// ===== END M2 =====
 		var manualRegionCosts v1alpha1.OriginList
 		var manualZoneCosts v1alpha1.OriginList
 		var manualSegmentCosts v1alpha1.OriginList
@@ -822,28 +856,54 @@ func (ctrl *NetworkTopologyController) syncHandler(key string) error {
 	ctrl.lock.Unlock()
 
 	// Patch ntCopy
-	err = ctrl.patchNetworkTopology(nt, ntCopy)
+	// ===== BEGIN M2 =====
+	// Pass the observed ConfigMap version and clear retries for the queue key on success.
+	err = ctrl.patchNetworkTopology(nt, ntCopy, configmap.ResourceVersion, sums)
 	if err == nil {
-		ctrl.ntQueue.Forget(nt)
+		ctrl.ntQueue.Forget(key)
 	}
+	// ===== END M2 =====
 	return err
 }
 
-func (ctrl *NetworkTopologyController) patchNetworkTopology(old, new *v1alpha1.NetworkTopology) error {
+// ===== BEGIN M2 =====
+// patchNetworkTopology applies a merge patch and verifies the latency map returned by the API server.
+func (ctrl *NetworkTopologyController) patchNetworkTopology(old, new *v1alpha1.NetworkTopology, cmRV string, sums map[string]float64) error {
 	if !reflect.DeepEqual(old, new) {
+		changed := logLatencyCalculation(old, new, cmRV, sums)
 		patch, err := util.CreateMergePatch(old, new)
 		if err != nil {
+			if changed > 0 {
+				klog.ErrorS(err, "nodeAverageLatency encoding failed", "networkTopology", klog.KObj(old), "configMapRV", cmRV)
+			}
 			return err
 		}
 
-		_, err = ctrl.ntClient.NetworktopologyV1alpha1().NetworkTopologies(old.Namespace).Patch(context.TODO(), old.Name, types.MergePatchType,
+		saved, err := ctrl.ntClient.NetworktopologyV1alpha1().NetworkTopologies(old.Namespace).Patch(context.TODO(), old.Name, types.MergePatchType,
 			patch, metav1.PatchOptions{})
 		if err != nil {
+			if changed > 0 {
+				klog.ErrorS(err, "nodeAverageLatency patch failed", "networkTopology", klog.KObj(old), "configMapRV", cmRV)
+			}
 			return err
+		}
+		if changed > 0 {
+			// An older CRD may prune unknown fields even when the patch succeeds. Check the returned latency map.
+			if saved == nil || !reflect.DeepEqual(saved.Status.NodeAverageLatency, new.Status.NodeAverageLatency) {
+				klog.ErrorS(fmt.Errorf("returned status differs from requested nodeAverageLatency"),
+					"nodeAverageLatency unconfirmed", "networkTopology", klog.KObj(old), "configMapRV", cmRV)
+			} else {
+				klog.InfoS("nodeAverageLatency confirmed", "networkTopology", klog.KObj(saved),
+					"configMap", new.Spec.ConfigmapName, "configMapRV", cmRV, "previousRV", old.ResourceVersion,
+					"resourceVersion", saved.ResourceVersion, "changedNodes", changed,
+					"measuredNodes", len(saved.Status.NodeAverageLatency), "nodeCount", saved.Status.NodeCount)
+			}
 		}
 	}
 	return nil
 }
+
+// ===== END M2 =====
 
 // Update the weights based on latency measurements saved in the configmap
 func updateGraph(ctrl *NetworkTopologyController, nodes []*v1.Node, configmap *v1.ConfigMap) error {
@@ -854,6 +914,11 @@ func updateGraph(ctrl *NetworkTopologyController, nodes []*v1.Node, configmap *v
 	ctrl.zoneGraph = util.NewGraph()
 	ctrl.nodeGraph = util.NewGraph()
 	ctrl.segmentGraph = util.NewGraph()
+	// ===== BEGIN M2 =====
+	// Clear the edge index before rebuilding the graph so removed links cannot survive a refresh.
+	ctrl.ZoneMap = make(map[util.ZoneKey]bool)
+	ctrl.SegmentMap = make(map[util.SegmentKey]bool)
+	// ===== END M2 =====
 
 	for _, n1 := range nodes {
 		r1 := util.GetNodeLabel(n1, v1.LabelTopologyRegion)
@@ -876,12 +941,14 @@ func updateGraph(ctrl *NetworkTopologyController, nodes []*v1.Node, configmap *v
 				// get cost from configmap
 				key := util.GetConfigmapCostQuery(n1.Name, n2.Name)
 
-				klog.V(5).InfoS("data:", "key", key, "configmap.Data", configmap.Data)
-
-				cost, err := strconv.Atoi(configmap.Data[key])
-				if err != nil {
-					klog.ErrorS(err, "Error converting cost...")
+				// ===== BEGIN M2 =====
+				// Round valid graph edges to whole milliseconds. Node averages use the original samples.
+				ms, valid := measurementMilliseconds(configmap.Data[key])
+				if !valid {
+					continue
 				}
+				cost := int(math.Round(ms))
+				// ===== END M2 =====
 
 				klog.V(5).InfoS("retrieved_cost:", "cost", cost)
 
@@ -942,7 +1009,9 @@ func getTopologyList(ctrl *NetworkTopologyController, nodes []*v1.Node,
 }
 
 func getOriginList(ctrl *NetworkTopologyController, nodes []*v1.Node, manualCosts v1alpha1.OriginList, label string) v1alpha1.OriginList {
-	var list v1alpha1.OriginList
+	// ===== BEGIN M2 =====
+	list := v1alpha1.OriginList{} // An unlabeled domain has an empty, required originList.
+	// ===== END M2 =====
 	var elements []string
 
 	// Sort Costs by origin, might not be sorted since were manually defined
@@ -1196,7 +1265,9 @@ func getRegionList(ctrl *NetworkTopologyController, nodes []*v1.Node, manualRegi
 */
 
 func getZoneList(ctrl *NetworkTopologyController, nodes []*v1.Node, manualZoneCosts v1alpha1.OriginList) v1alpha1.OriginList {
-	var zoneList v1alpha1.OriginList
+	// ===== BEGIN M2 =====
+	zoneList := v1alpha1.OriginList{} // Keep an empty cluster valid against the CRD.
+	// ===== END M2 =====
 	var zones []string
 
 	for _, n := range nodes {
